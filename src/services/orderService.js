@@ -273,15 +273,55 @@ export const placeOrder = async ({
     );
     const campaignCommitted = matchedForStock.reduce((sum, c) => sum + (Number(c.current_hold) || 0), 0);
 
-    if (vId) {
-      const [vrows] = await db.query('SELECT * FROM product_variant WHERE id = ? AND product_id = ?', [vId, p.id]);
-      if (!vrows.length) throw Object.assign(new Error(`Variant not found for ${p.product_name}`), { status: 404 });
-      variantRow = vrows[0];
-      const availableVariantStock = variantRow.stock_quantity - campaignCommitted;
-      if (availableVariantStock < item.quantity) throw Object.assign(new Error(`Insufficient stock for ${p.product_name}`), { status: 400 });
-    } else {
-      const availableStock = p.stock_quantity - campaignCommitted;
-      if (availableStock < item.quantity) throw Object.assign(new Error(`Insufficient stock for ${p.product_name}`), { status: 400 });
+    // BUG FIX: stock availability was checked with a plain SELECT here, but
+    // the actual decrement (product_variant/product.stock_quantity) only
+    // happened much later in this function, with a live cart/order insert
+    // and several other queries running in between — nothing locked the
+    // row for that whole window. Two customers checking out the last unit(s)
+    // of the same product/variant at the same time could both pass this
+    // check and both succeed, overselling stock the same way the campaign
+    // join endpoints used to. This now locks the product/variant row with
+    // FOR UPDATE and performs the check-then-decrement atomically inside a
+    // single transaction, so a second concurrent checkout is forced to wait
+    // and then correctly sees the reduced stock.
+    const stockConn = await db.getConnection();
+    try {
+      await stockConn.beginTransaction();
+      if (vId) {
+        const [vrows] = await stockConn.query(
+          'SELECT * FROM product_variant WHERE id = ? AND product_id = ? FOR UPDATE',
+          [vId, p.id]
+        );
+        if (!vrows.length) throw Object.assign(new Error(`Variant not found for ${p.product_name}`), { status: 404 });
+        variantRow = vrows[0];
+        const availableVariantStock = variantRow.stock_quantity - campaignCommitted;
+        if (availableVariantStock < item.quantity) {
+          throw Object.assign(new Error(`Insufficient stock for ${p.product_name}`), { status: 400 });
+        }
+        await stockConn.query(
+          'UPDATE product_variant SET stock_quantity = stock_quantity - ? WHERE id = ?',
+          [item.quantity, vId]
+        );
+      } else {
+        const [lockedProductRows] = await stockConn.query(
+          'SELECT stock_quantity FROM product WHERE id = ? FOR UPDATE',
+          [p.id]
+        );
+        const availableStock = (lockedProductRows[0]?.stock_quantity ?? p.stock_quantity) - campaignCommitted;
+        if (availableStock < item.quantity) {
+          throw Object.assign(new Error(`Insufficient stock for ${p.product_name}`), { status: 400 });
+        }
+        await stockConn.query(
+          'UPDATE product SET stock_quantity = stock_quantity - ? WHERE id = ?',
+          [item.quantity, p.id]
+        );
+      }
+      await stockConn.commit();
+    } catch (e) {
+      await stockConn.rollback();
+      throw e;
+    } finally {
+      stockConn.release();
     }
 
     const [crows] = await db.query('SELECT * FROM customer WHERE id = ?', [customerId]);
@@ -484,11 +524,12 @@ export const placeOrder = async ({
       console.error('[placeOrder] ledger append failed (non-fatal):', ledgerErr.message);
     }
 
+    // Stock was already checked-and-decremented atomically above (locked
+    // transaction). For a variant sale, still resync the product-level
+    // cached total so other screens reading product.stock_quantity stay
+    // consistent with the variant tables.
     if (vId) {
-      await db.query('UPDATE product_variant SET stock_quantity = stock_quantity - ? WHERE id = ?', [item.quantity, vId]);
       await syncProductStockFromVariants(p.id);
-    } else {
-      await db.query('UPDATE product SET stock_quantity = stock_quantity - ? WHERE id = ?', [item.quantity, p.id]);
     }
 
     // BUG FIX: this ran unconditionally for every order item, regardless of
@@ -503,25 +544,40 @@ export const placeOrder = async ({
     // actual deal purchase (isDealItem, set above from the cart row's
     // price_type — see the cartRow lookup) — a normal order must never
     // touch another campaign's hold state.
+    // BUG FIX: this used to look up "any ACTIVE campaign for this
+    // product/variant" and only clean up campaign_hold if one was found.
+    // But a DEAL cart row (isDealItem) only ever exists *because* its
+    // campaign already completed and _completeCampaignAndReset already
+    // flipped it to status = 'COMPLETED' — so status = 'ACTIVE' can never
+    // match the very campaign this hold belongs to. That made the whole
+    // cleanup block dead code for its actual purpose: campaign_hold rows
+    // from completed deals were never deleted, and current_hold was never
+    // touched, leaving orphaned hold rows behind on every single deal
+    // conversion. Look the hold row up directly by customer/product/variant
+    // instead of re-deriving "the active campaign" first, and only
+    // decrement current_hold if that hold's campaign is still ACTIVE
+    // (a COMPLETED campaign's target is already locked in and must not be
+    // decremented after the fact).
     if (isDealItem) {
-      // Match the campaign for the exact variant being checked out — a product can
-      // have several variant-scoped campaigns active at once, so grabbing "any"
-      // active campaign here could clear/decrement the wrong one.
-      const [activeCampaigns] = await db.query(
-        "SELECT id, variant_id FROM campaign WHERE product_id = ? AND status = 'ACTIVE'",
-        [p.id]
+      const [holdRows] = await db.query(
+        `SELECT ch.id AS hold_id, ch.campaign_id, c.status AS campaign_status
+         FROM campaign_hold ch
+         JOIN campaign c ON c.id = ch.campaign_id
+         WHERE ch.customer_id = ? AND ch.product_id = ? AND ch.variant_id = ?
+         LIMIT 1`,
+        [customerId, item.productId, vId]
       );
-      const matchedCampaign = activeCampaigns.find(c => vId && Number(c.variant_id) === vId)
-        || activeCampaigns.find(c => !c.variant_id);
-      if (matchedCampaign) {
-        const campaignId = matchedCampaign.id;
-        const [holdRow] = await db.query(
-          'SELECT id FROM campaign_hold WHERE campaign_id = ? AND customer_id = ? AND variant_id = ?',
+      if (holdRows.length) {
+        const { campaign_id: campaignId, campaign_status: campaignStatus } = holdRows[0];
+        await db.query(
+          'DELETE FROM campaign_hold WHERE campaign_id = ? AND customer_id = ? AND variant_id = ?',
           [campaignId, customerId, vId]
         );
-        if (holdRow.length) {
-          await db.query('DELETE FROM campaign_hold WHERE campaign_id = ? AND customer_id = ? AND variant_id = ?', [campaignId, customerId, vId]);
-          await db.query('UPDATE campaign SET current_hold = GREATEST(0, current_hold - 1) WHERE id = ?', [campaignId]);
+        if (campaignStatus === 'ACTIVE') {
+          await db.query(
+            'UPDATE campaign SET current_hold = GREATEST(0, current_hold - 1) WHERE id = ?',
+            [campaignId]
+          );
         }
       }
     }

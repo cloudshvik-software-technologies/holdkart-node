@@ -136,12 +136,6 @@ export const joinCampaign = async ({ customerId, campaignId, quantity = 1, cashf
   if (!rows.length) { const e = new Error('Campaign not found or inactive'); e.status = 404; throw e; }
   const c = rows[0];
 
-  const [existing] = await db.query(
-    'SELECT id FROM campaign_hold WHERE campaign_id = ? AND customer_id = ?',
-    [campaignId, customerId]
-  );
-  if (existing.length) { const e = new Error('You have already joined this campaign'); e.status = 409; throw e; }
-
   // Compute the deposit BEFORE inserting hold rows so each row can carry its own
   // share of the amount paid — this is what lets the admin panel show a proper
   // "amount paid" per buyer instead of only an aggregate campaign price.
@@ -154,23 +148,74 @@ export const joinCampaign = async ({ customerId, campaignId, quantity = 1, cashf
   await verifyDeposit(cashfreeOrderId, totalDeposit);
   const paymentStatus   = totalDeposit > 0 ? 'PAID' : 'NOT_REQUIRED';
 
-  for (let i = 0; i < quantity; i++) {
-    await db.query(
-      `INSERT INTO campaign_hold
-         (campaign_id, customer_id, product_id, deposit_amount, payment_status, cashfree_order_id)
-       VALUES (?,?,?,?,?,?)`,
-      [campaignId, customerId, c.product_id, depositPerRow, paymentStatus, cashfreeOrderId]
+  // BUG FIX: neither the "already joined" check nor the target/quantity check
+  // was ever done inside a lock, so (a) two concurrent requests for the last
+  // open slot could both pass the check and both insert, and (b) a single
+  // request could request a `quantity` bigger than the slots actually left —
+  // the campaign's current_hold was only ever capped with LEAST(...,target)
+  // *after* the fact, so the customer was charged and given campaign_hold
+  // rows for units the deal never had room for (overselling). This now locks
+  // the campaign row for the duration of the check-then-insert sequence and
+  // rejects/refuses any join that would push current_hold past target.
+  const conn = await db.getConnection();
+  let updatedCampaign;
+  try {
+    await conn.beginTransaction();
+
+    const [locked] = await conn.query(
+      `SELECT id, target, current_hold, status FROM campaign WHERE id = ? FOR UPDATE`,
+      [campaignId]
     );
+    if (!locked.length || locked[0].status !== 'ACTIVE') {
+      const e = new Error('Campaign not found or inactive'); e.status = 404; throw e;
+    }
+
+    const [existing] = await conn.query(
+      'SELECT id FROM campaign_hold WHERE campaign_id = ? AND customer_id = ?',
+      [campaignId, customerId]
+    );
+    if (existing.length) { const e = new Error('You have already joined this campaign'); e.status = 409; throw e; }
+
+    const remaining = locked[0].target - locked[0].current_hold;
+    if (quantity > remaining) {
+      const e = new Error(
+        remaining > 0
+          ? `Only ${remaining} slot(s) left in this deal. Please reduce the quantity.`
+          : 'This deal has already reached its target and is no longer accepting joins.'
+      );
+      e.status = 409;
+      throw e;
+    }
+
+    for (let i = 0; i < quantity; i++) {
+      await conn.query(
+        `INSERT INTO campaign_hold
+           (campaign_id, customer_id, product_id, deposit_amount, payment_status, cashfree_order_id)
+         VALUES (?,?,?,?,?,?)`,
+        [campaignId, customerId, c.product_id, depositPerRow, paymentStatus, cashfreeOrderId]
+      );
+    }
+
+    const [, updRows] = await conn.query(
+      'UPDATE campaign SET current_hold = current_hold + ? WHERE id = ? RETURNING *',
+      [quantity, campaignId]
+    );
+    updatedCampaign = updRows && updRows[0];
+
+    await conn.commit();
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
   }
 
-  await db.query(
-    'UPDATE campaign SET current_hold = LEAST(current_hold + ?, target) WHERE id = ?',
-    [quantity, campaignId]
-  );
-
-  const [updated] = await db.query('SELECT * FROM campaign WHERE id = ?', [campaignId]);
-  if (updated[0] && updated[0].current_hold >= updated[0].target) {
-    await _completeCampaignAndReset(updated[0]);
+  if (!updatedCampaign) {
+    const [updated] = await db.query('SELECT * FROM campaign WHERE id = ?', [campaignId]);
+    updatedCampaign = updated[0];
+  }
+  if (updatedCampaign && updatedCampaign.current_hold >= updatedCampaign.target) {
+    await _completeCampaignAndReset(updatedCampaign);
   }
 
   // Record the advance/deposit amount — this endpoint previously joined the
@@ -501,19 +546,6 @@ export const startOrJoinCampaign = async ({ customerId, productId, variantId = n
     campaign = newCampaign[0];
   }
 
-  // Scope the "already joined" check to this variant — a whole-product campaign can be
-  // shared by several colour/size combinations, so a hold on a different variant should
-  // not block joining this one.
-  const [existing] = await db.query(
-    'SELECT id FROM campaign_hold WHERE campaign_id = ? AND customer_id = ? AND variant_id = ?',
-    [campaign.id, customerId, variantId]
-  );
-  if (existing.length) {
-    const e = new Error('You have already joined this campaign');
-    e.status = 409;
-    throw e;
-  }
-
   // Look up pricing BEFORE inserting hold rows so the deposit can be recorded
   // directly on each campaign_hold row (proper per-buyer payment tracking),
   // not just in a loosely-linked transaction record.
@@ -531,24 +563,79 @@ export const startOrJoinCampaign = async ({ customerId, productId, variantId = n
   await verifyDeposit(cashfreeOrderId, totalDeposit);
   const paymentStatus  = totalDeposit > 0 ? 'PAID' : 'NOT_REQUIRED';
 
-  // Insert one row per unit
-  for (let i = 0; i < quantity; i++) {
-    await db.query(
-      `INSERT INTO campaign_hold
-         (campaign_id, customer_id, product_id, variant_id, deposit_amount, payment_status, cashfree_order_id)
-       VALUES (?,?,?,?,?,?,?)`,
-      [campaign.id, customerId, productId, variantId, depositPerRow, paymentStatus, cashfreeOrderId]
+  // BUG FIX: same overselling bug as joinCampaign — the "already joined" check
+  // and the target/quantity check both ran unlocked, so a request for more
+  // units than were actually left in the deal (or two concurrent requests for
+  // the last slot) could both succeed, charging customers for units the deal
+  // had no room for. Lock the campaign row and validate remaining slots
+  // atomically with the insert + current_hold bump.
+  const conn = await db.getConnection();
+  let updatedCampaign;
+  try {
+    await conn.beginTransaction();
+
+    const [locked] = await conn.query(
+      `SELECT id, target, current_hold, status FROM campaign WHERE id = ? FOR UPDATE`,
+      [campaign.id]
     );
+    if (!locked.length || locked[0].status !== 'ACTIVE') {
+      const e = new Error('Campaign not found or inactive'); e.status = 404; throw e;
+    }
+
+    // Scope the "already joined" check to this variant — a whole-product campaign can be
+    // shared by several colour/size combinations, so a hold on a different variant should
+    // not block joining this one.
+    const [existing] = await conn.query(
+      'SELECT id FROM campaign_hold WHERE campaign_id = ? AND customer_id = ? AND variant_id = ?',
+      [campaign.id, customerId, variantId]
+    );
+    if (existing.length) {
+      const e = new Error('You have already joined this campaign');
+      e.status = 409;
+      throw e;
+    }
+
+    const remaining = locked[0].target - locked[0].current_hold;
+    if (quantity > remaining) {
+      const e = new Error(
+        remaining > 0
+          ? `Only ${remaining} slot(s) left in this deal. Please reduce the quantity.`
+          : 'This deal has already reached its target and is no longer accepting joins.'
+      );
+      e.status = 409;
+      throw e;
+    }
+
+    // Insert one row per unit
+    for (let i = 0; i < quantity; i++) {
+      await conn.query(
+        `INSERT INTO campaign_hold
+           (campaign_id, customer_id, product_id, variant_id, deposit_amount, payment_status, cashfree_order_id)
+         VALUES (?,?,?,?,?,?,?)`,
+        [campaign.id, customerId, productId, variantId, depositPerRow, paymentStatus, cashfreeOrderId]
+      );
+    }
+
+    const [, updRows] = await conn.query(
+      'UPDATE campaign SET current_hold = current_hold + ? WHERE id = ? RETURNING *',
+      [quantity, campaign.id]
+    );
+    updatedCampaign = updRows && updRows[0];
+
+    await conn.commit();
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
   }
 
-  await db.query(
-    'UPDATE campaign SET current_hold = LEAST(current_hold + ?, target) WHERE id = ?',
-    [quantity, campaign.id]
-  );
-
-  const [updated] = await db.query('SELECT * FROM campaign WHERE id = ?', [campaign.id]);
-  if (updated[0] && updated[0].current_hold >= updated[0].target) {
-    await _completeCampaignAndReset(updated[0]);
+  if (!updatedCampaign) {
+    const [updated] = await db.query('SELECT * FROM campaign WHERE id = ?', [campaign.id]);
+    updatedCampaign = updated[0];
+  }
+  if (updatedCampaign && updatedCampaign.current_hold >= updatedCampaign.target) {
+    await _completeCampaignAndReset(updatedCampaign);
   }
 
   // Record deposit transaction using actual payment info from frontend
@@ -658,25 +745,66 @@ export const addToDeal = async ({ customerId, productId, variantId = null, quant
   await verifyDeposit(cashfreeOrderId, totalDeposit);
   const paymentStatus  = totalDeposit > 0 ? 'PAID' : 'NOT_REQUIRED';
 
-  // Insert one row per unit
-  for (let i = 0; i < quantity; i++) {
-    await db.query(
-      `INSERT INTO campaign_hold
-         (campaign_id, customer_id, product_id, variant_id, deposit_amount, payment_status, cashfree_order_id)
-       VALUES (?,?,?,?,?,?,?)`,
-      [campaign.id, customerId, productId, variantId, depositPerRow, paymentStatus, cashfreeOrderId]
+  // BUG FIX: same overselling bug as joinCampaign/startOrJoinCampaign — an
+  // already-joined customer adding more units via addToDeal was never checked
+  // against how many slots were actually left, and nothing locked the
+  // campaign row, so this could push the deal well past its target while
+  // still charging the customer for every unit requested.
+  const conn = await db.getConnection();
+  let updatedCampaign;
+  try {
+    await conn.beginTransaction();
+
+    const [locked] = await conn.query(
+      `SELECT id, target, current_hold, status FROM campaign WHERE id = ? FOR UPDATE`,
+      [campaign.id]
     );
+    if (!locked.length || locked[0].status !== 'ACTIVE') {
+      const e = new Error('No active campaign found for this product'); e.status = 404; throw e;
+    }
+
+    const remaining = locked[0].target - locked[0].current_hold;
+    if (quantity > remaining) {
+      const e = new Error(
+        remaining > 0
+          ? `Only ${remaining} slot(s) left in this deal. Please reduce the quantity.`
+          : 'This deal has already reached its target and is no longer accepting more units.'
+      );
+      e.status = 409;
+      throw e;
+    }
+
+    // Insert one row per unit
+    for (let i = 0; i < quantity; i++) {
+      await conn.query(
+        `INSERT INTO campaign_hold
+           (campaign_id, customer_id, product_id, variant_id, deposit_amount, payment_status, cashfree_order_id)
+         VALUES (?,?,?,?,?,?,?)`,
+        [campaign.id, customerId, productId, variantId, depositPerRow, paymentStatus, cashfreeOrderId]
+      );
+    }
+
+    const [, updRows] = await conn.query(
+      'UPDATE campaign SET current_hold = current_hold + ? WHERE id = ? RETURNING *',
+      [quantity, campaign.id]
+    );
+    updatedCampaign = updRows && updRows[0];
+
+    await conn.commit();
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
   }
 
-  await db.query(
-    'UPDATE campaign SET current_hold = LEAST(current_hold + ?, target) WHERE id = ?',
-    [quantity, campaign.id]
-  );
-
-  const [updated] = await db.query('SELECT * FROM campaign WHERE id = ?', [campaign.id]);
-  const dealCompleted = !!(updated[0] && updated[0].current_hold >= updated[0].target);
+  if (!updatedCampaign) {
+    const [updated] = await db.query('SELECT * FROM campaign WHERE id = ?', [campaign.id]);
+    updatedCampaign = updated[0];
+  }
+  const dealCompleted = !!(updatedCampaign && updatedCampaign.current_hold >= updatedCampaign.target);
   if (dealCompleted) {
-    await _completeCampaignAndReset(updated[0]);
+    await _completeCampaignAndReset(updatedCampaign);
   }
 
   // Record deposit transaction for the added slots
