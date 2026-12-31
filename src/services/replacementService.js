@@ -21,12 +21,12 @@ async function inTransaction(work) {
 const stockRow = (r) => (Number(r.variant_id) > 0
   ? ['product_variant', r.variant_id] : ['product', r.product_id]);
 
-async function pendingRequest(c, requestId, sellerId) {
+async function pendingRequest(c, requestId, sellerId, appeal = false) {
   const [rows] = await c.query('SELECT * FROM order_cancel_request WHERE id = ? FOR UPDATE', [requestId]);
   const req = rows[0];
   if (!req || req.resolution_type !== 'Replace') throw fail('Replacement request not found', 404);
   if (String(req.seller_id) !== String(sellerId)) throw fail('Not your request', 403);
-  if (req.status !== 'Pending') throw fail(`Request is already ${req.status}`);
+  if (appeal ? req.appeal_status !== 'PENDING' : req.status !== 'Pending') throw fail(`Request is already ${req.status}`);
   return req;
 }
 
@@ -34,8 +34,9 @@ const notify = (c, customerId, title, message) => c.query(
   'INSERT INTO customer_notification (customer_id, title, message, type) VALUES (?,?,?,?)',
   [customerId, title, message, 'CANCEL_REQUEST']);
 
-export const approve = (requestId, sellerId) => inTransaction(async (c) => {
-  const req = await pendingRequest(c, requestId, sellerId);
+export const approve = (requestId, sellerId, appeal = false) => inTransaction(async (c) => {
+  const req = await pendingRequest(c, requestId, sellerId, appeal);
+  if (appeal) await c.query("UPDATE order_cancel_request SET appeal_status = 'APPROVED' WHERE id = ?", [req.id]);
   const [[order]] = await c.query('SELECT * FROM orders WHERE id = ?', [req.order_id]);
   const [table, id] = stockRow(order);
 
@@ -68,7 +69,7 @@ export const approve = (requestId, sellerId) => inTransaction(async (c) => {
 export const reject = (requestId, sellerId, reason) => inTransaction(async (c) => {
   const req = await pendingRequest(c, requestId, sellerId);
   const why = String(reason || '').trim().slice(0, 500) || 'No reason given';
-  await c.query("UPDATE order_cancel_request SET status = 'Rejected', rejection_reason = ? WHERE id = ?", [why, req.id]);
+  await c.query("UPDATE order_cancel_request SET status = 'Rejected', rejection_reason = ?, rejected_at = now() WHERE id = ?", [why, req.id]);
   await c.query("UPDATE orders SET order_status = 'Delivered' WHERE id = ?", [req.order_id]);
   await notify(c, req.customer_id, 'Replacement rejected', `Reason: ${why}`);
   return { message: 'Replacement rejected' };
@@ -120,3 +121,23 @@ export const inspect = (id, sellerId, condition, note) => inTransaction(async (c
     [condition, String(note || '').slice(0, 500), condition === 'OK' ? null : 'OPEN', id]);
   return { condition, disputed: condition !== 'OK' };
 });
+
+// One appeal per rejection, within 48 hours.
+export const appeal = async (orderId, customerId, note) => {
+  const text = String(note || '').trim().slice(0, 500);
+  if (!text) throw fail('Please explain why you are appealing', 400);
+  const [meta] = await db.query(
+    `UPDATE order_cancel_request SET appeal_status = 'PENDING', appeal_note = ?
+      WHERE order_id = ? AND customer_id = ? AND resolution_type = 'Replace' AND status = 'Rejected'
+        AND appeal_status IS NULL AND rejected_at > now() - interval '48 hours'`,
+    [text, orderId, customerId]);
+  if (!meta.affectedRows) throw fail('Appeal not available: already used, or 48 hours have passed');
+  return { message: 'Appeal sent to admin' };
+};
+
+export const upholdRejection = async (requestId) => {
+  const [meta] = await db.query(
+    "UPDATE order_cancel_request SET appeal_status = 'UPHELD' WHERE id = ? AND appeal_status = 'PENDING'", [requestId]);
+  if (!meta.affectedRows) throw fail('No open appeal');
+  return { message: 'Rejection upheld' };
+};

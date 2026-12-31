@@ -67,4 +67,49 @@ const query = async (sql, params = []) => {
   return [rows, result.fields];
 };
 
-export default { query, pool };
+// ── getConnection (transaction support) ─────────────────────────────────────
+// BUG FIX: this file only ever exposed the pooled `query()` helper, which
+// runs every statement on whichever client the pool hands it — so a
+// SELECT ... FOR UPDATE followed by an UPDATE could land on two different
+// physical connections and the row lock would be meaningless, and there was
+// no way to make a check-then-write sequence atomic at all. campaignService's
+// joinCampaign/startOrJoinCampaign/addToDeal need exactly that (lock the
+// campaign row, verify remaining slots, insert holds, bump current_hold) to
+// stop concurrent joins from overselling a deal's target. Mirrors the same
+// mysql2-style getConnection/beginTransaction/commit/rollback/release shim
+// already used in the seller backend's db.js.
+const runOnExecutor = async (executor, sql, params = []) => {
+  let text = convertPlaceholders(sql);
+  const isInsert = INSERT_RE.test(text);
+  const alreadyHasReturning = /RETURNING/i.test(text);
+
+  if (isInsert && !alreadyHasReturning) {
+    text = text.replace(/;\s*$/, '') + ' RETURNING id';
+  }
+
+  const result = await executor(text, params);
+  const rows = result.rows;
+
+  if (isInsert || /^\s*(UPDATE|DELETE)\b/i.test(text)) {
+    const meta = {
+      affectedRows: result.rowCount,
+      insertId: isInsert && rows[0] ? rows[0].id : undefined,
+    };
+    return [meta, rows];
+  }
+
+  return [rows, result.fields];
+};
+
+const getConnection = async () => {
+  const client = await pool.connect();
+  return {
+    query: (sql, params = []) => runOnExecutor((t, p) => client.query(t, p), sql, params),
+    beginTransaction: () => client.query('BEGIN'),
+    commit: () => client.query('COMMIT'),
+    rollback: () => client.query('ROLLBACK'),
+    release: () => client.release(),
+  };
+};
+
+export default { query, getConnection, pool };
